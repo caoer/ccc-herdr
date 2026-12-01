@@ -764,16 +764,24 @@ func TestSessionMapIsNotASession(t *testing.T) {
 }
 
 // testGuard is the ccc-herdr path resume reports name under withLauncher.
-const testGuard = "/test/bin/ccc-herdr"
+var testGuard = "/test/bin/ccc-herdr"
 
 // withLauncher installs the ucc launcher resume reports name, pins the guard
-// to testGuard, and returns the launcher's path; without it the painter
-// reports no resume (a host without ucc).
+// to an existing executable file in a temp dir, and returns the launcher's
+// path; without it the painter reports no resume (a host without ucc).
 func withLauncher(t *testing.T) string {
 	t.Helper()
-	oldGuard := resumeGuard
-	resumeGuard = func() string { return testGuard }
-	t.Cleanup(func() { resumeGuard = oldGuard })
+	guardFile := filepath.Join(t.TempDir(), "ccc-herdr")
+	if err := os.WriteFile(guardFile, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldGuard, oldTestGuard := resumeGuard, testGuard
+	testGuard = guardFile
+	resumeGuard = func() string { return guardFile }
+	t.Cleanup(func() {
+		resumeGuard = oldGuard
+		testGuard = oldTestGuard
+	})
 	path := filepath.Join(facts.UCCHome(), "bin", "ucc-auto")
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)

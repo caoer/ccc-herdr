@@ -91,7 +91,7 @@ func main() {
 	case "idle":
 		code = runIdle(os.Args[2:])
 	default:
-		fmt.Fprintln(os.Stderr, "usage: ccc-herdr jump|jumper|focus <query>|list|painter run|painter start|check [sid]|paint [sid]|openfile|filepicker|open-exec|resume <sid> <launcher>|reap|reaper|idle [--close]")
+		fmt.Fprintln(os.Stderr, "usage: ccc-herdr jump|jumper|focus <query>|list|painter run|painter start|painter restart|check [sid]|paint [sid]|openfile|filepicker|open-exec|resume <sid> <launcher>|reap|reaper|idle [--close]")
 		code = 2
 	}
 	os.Exit(code)

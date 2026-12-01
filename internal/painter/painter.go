@@ -92,18 +92,23 @@ type sessState struct {
 	lastPending int // -1 = unknown → first AUQ decision always sends
 	auqSentAt   time.Time
 
-	// resumeStart is the SessionStart this session last asked a sweep for:
-	// a new seat in a pane gets its resume command within a tick, once.
-	resumeStart time.Time
+	// resumeStart / resumeLauncher are the SessionStart and resolved launcher
+	// this session last asked a sweep for: a new seat (or one whose profile
+	// just became known) gets its resume command within a tick, once.
+	resumeStart    time.Time
+	resumeLauncher string
 }
 
 // resumeHold is one pane's accepted resume command. start is the seat's
 // SessionStart it was reported for: herdr drops the command when the seat's
 // process exits to the shell, so a relaunch of the same id is a new start
-// that must report it again.
+// that must report it again. launcher and guard are recorded so a profile or
+// guard change re-reports immediately rather than waiting for resumeRenew.
 type resumeHold struct {
 	sid              string
 	start            time.Time
+	launcher         string
+	guard            string
 	sockDev, sockIno uint64
 	at               time.Time
 	failure          string // last logged rejection, so a retry loop logs once
@@ -163,6 +168,12 @@ type Painter struct {
 	deadSweeps int
 	quit       chan struct{}
 	quitOnce   sync.Once
+
+	// self snapshots this process's executable at Run start; restartExe is
+	// populated before closing quit when a plugin reinstall or rebuild replaces
+	// our binary so runPainterLoop can exec the replacement in place.
+	self       *exeIdentity
+	restartExe string
 }
 
 func New(cfgPath string, logger *log.Logger) *Painter {
@@ -283,12 +294,18 @@ func (a fileStamp) same(b fileStamp) bool { return a.size == b.size && a.mod.Equ
 func (p *Painter) pollLoop(ctx context.Context) {
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
+	exeTicker := time.NewTicker(exeCheckInterval)
+	defer exeTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-p.quit:
 			return
+		case <-exeTicker.C:
+			if p.checkSelfReplaced() {
+				return
+			}
 		case <-ticker.C:
 			p.pollOnce()
 		}
@@ -506,6 +523,9 @@ func (p *Painter) Sweep() {
 }
 
 func (p *Painter) sweepOnce() {
+	if p.checkSelfReplaced() {
+		return
+	}
 	dir := facts.CacheDir()
 	if dir == "" {
 		return
@@ -631,11 +651,13 @@ type claimant struct {
 // saw leaves the pane to herdr; a pane with no herdr id takes the newest live
 // claimant.
 func (p *Painter) paintResumes(best map[paneKey]claimant, byPane map[paneKey]map[string]claimant, native map[paneKey]string, started, ended map[string]time.Time, gone map[paneKey]bool) {
-	launcher := resumeLauncher()
-	if launcher == "" || !p.config().Enabled {
+	if !p.config().Enabled {
 		return
 	}
 	guard := resumeGuard()
+	if guard != "" && !isExecutableFile(guard) {
+		guard = ""
+	}
 	owners := map[paneKey]claimant{}
 	ownerPane := map[string]paneKey{}
 	for k, c := range best {
@@ -651,6 +673,10 @@ func (p *Painter) paintResumes(best map[paneKey]claimant, byPane map[paneKey]map
 		ownerPane[owner.sid] = k
 	}
 	for k, owner := range owners {
+		launcher := resumeLauncherFor(owner.cache)
+		if launcher == "" {
+			continue
+		}
 		p.paintResume(k, owner.sid, owner.cache.LastSessionStart, launcher, guard)
 	}
 
@@ -699,7 +725,7 @@ func (p *Painter) paintResume(k paneKey, sid string, start time.Time, launcher, 
 	p.mu.Lock()
 	h := p.resume[k]
 	p.mu.Unlock()
-	if h.sid == sid && h.start.Equal(start) && h.sockDev == dev && h.sockIno == ino && now.Sub(h.at) < resumeRenew {
+	if h.sid == sid && h.start.Equal(start) && h.launcher == launcher && h.guard == guard && h.sockDev == dev && h.sockIno == ino && now.Sub(h.at) < resumeRenew {
 		return
 	}
 	err := herdr.SendReport(k.sock, ComposeResume(k.pane, sid, launcher, guard))
@@ -713,7 +739,7 @@ func (p *Painter) paintResume(k paneKey, sid string, start time.Time, launcher, 
 		return
 	}
 	delete(p.resumeFailure, k)
-	p.resume[k] = resumeHold{sid: sid, start: start, sockDev: dev, sockIno: ino, at: now}
+	p.resume[k] = resumeHold{sid: sid, start: start, launcher: launcher, guard: guard, sockDev: dev, sockIno: ino, at: now}
 }
 
 func (p *Painter) dropResume(k paneKey) {
@@ -723,51 +749,34 @@ func (p *Painter) dropResume(k paneKey) {
 	p.mu.Unlock()
 }
 
-// resumeLauncher is the ucc launcher a restored pane resumes through, by
-// absolute path; "" on a host without ucc, where no resume is reported. On
-// `--resume` it restores the session's profile, model, effort and role.
-func resumeLauncher() string {
-	home := facts.UCCHome()
-	if home == "" {
-		return ""
-	}
-	path := filepath.Join(home, "bin", "ucc-auto")
-	if info, err := os.Stat(path); err != nil || info.IsDir() {
-		return ""
-	}
-	return path
-}
-
 // resumeGuard is the ccc-herdr binary a restored pane runs first, by absolute
 // path: its `resume` verb execs the launcher only when no live process already
-// runs the session. "" when this executable cannot be named; the pane then
-// resumes through the launcher directly. A var so a test pins the path.
-var resumeGuard = func() string {
-	path, err := os.Executable()
-	if err != nil {
-		return ""
-	}
-	return path
-}
+// runs the session. Prefers StableGuardPath() so saved commands survive plugin
+// reinstalls, and returns "" whenever no executable guard exists on disk. A var
+// so a test pins the path.
+var resumeGuard = resolveResumeGuard
 
-// askResumeSweep runs one sweep per SessionStart of a bound session that does
-// not hold its pane's resume command for that start, so a new seat's command —
-// or a relaunched seat's, which herdr dropped at the exit — lands within a
-// poll tick rather than at the next periodic sweep. The sweep's election, not
-// this session, decides who gets the pane.
+// askResumeSweep runs one sweep per SessionStart (or launcher resolution
+// change) of a bound session that does not hold its pane's resume command for
+// that start and launcher, so a new seat's command — or a relaunched seat's,
+// which herdr dropped at the exit — lands within a poll tick rather than at
+// the next periodic sweep. The sweep's election, not this session, decides who
+// gets the pane.
 func (p *Painter) askResumeSweep(sid string, cache facts.Cache) {
 	k := paneKey{cache.HerdrSocketPath, cache.HerdrPaneID}
+	launcher := resumeLauncherFor(cache)
 	p.mu.Lock()
 	h := p.resume[k]
 	p.mu.Unlock()
-	holds := h.sid == sid && h.start.Equal(cache.LastSessionStart)
+	holds := h.sid == sid && h.start.Equal(cache.LastSessionStart) && h.launcher == launcher
 	if holds {
 		return
 	}
 	st := p.state(sid)
 	st.mu.Lock()
-	fresh := !cache.LastSessionStart.Equal(st.resumeStart)
+	fresh := !cache.LastSessionStart.Equal(st.resumeStart) || (launcher != "" && launcher != st.resumeLauncher)
 	st.resumeStart = cache.LastSessionStart
+	st.resumeLauncher = launcher
 	st.mu.Unlock()
 	if fresh {
 		p.Sweep()
