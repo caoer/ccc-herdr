@@ -18,8 +18,9 @@ import (
 	"github.com/caoer/ccc-herdr/internal/painter"
 )
 
-// runPainter dispatches the painter verbs: `run` (resident loop, foreground)
-// and `start` (idempotent detach — what the herdr [[startup]] hook calls).
+// runPainter dispatches the painter verbs: `run` (resident loop, foreground),
+// `start` (idempotent detach — what the herdr [[startup]] hook calls), and
+// `restart` (stop incumbent and detach — what upgrades call).
 func runPainter(args []string) int {
 	verb := ""
 	if len(args) > 0 {
@@ -116,6 +117,13 @@ func startPainter(takeover bool) int {
 	}
 	release, free := painter.AcquireSingleton()
 	if !free {
+		// If herdr's [[startup]] hook ran `painter start` from a newly
+		// installed plugin binary while an incumbent still holds the lock,
+		// refresh the stable guard link so the incumbent self-restarts onto
+		// it; a worktree or dev binary stays a true no-op.
+		if exe, ok := painter.CurrentExecutable(); ok && exe == painter.InstalledPluginBinary() {
+			_, _ = painter.SyncGuardLink(exe)
+		}
 		fmt.Println("ccc-herdr: painter already running")
 		return 0
 	}
@@ -175,14 +183,40 @@ func runPainterLoop() int {
 
 	logger := log.New(os.Stdout, "", log.LstdFlags)
 	p := painter.New(painter.ConfigPath(), logger)
+	p.WatchSelfBinary()
 	logger.Printf("painter up — config %s, cache %s", painter.ConfigNote(p.CfgPath), facts.CacheDir())
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-	if err := p.Run(ctx); err != nil {
+	err := p.Run(ctx)
+	stop()
+	if err != nil {
 		return fail(err)
 	}
+	if restartExe := p.RestartTarget(); restartExe != "" {
+		// Hold the O_CLOEXEC lock fd until execve succeeds so no concurrent
+		// starter races with our replacement; the kernel closes it atomically
+		// as the new binary takes over, or defer release() frees it on error.
+		if err := execPainterWithRetry(restartExe, 3*time.Second); err != nil {
+			return fail(fmt.Errorf("restart painter onto %s: %w", restartExe, err))
+		}
+	}
 	return 0
+}
+
+// execPainterWithRetry replaces this process with target, briefly retrying
+// ETXTBSY / ENOEXEC while an in-place `go build -o` finishes writing the file.
+func execPainterWithRetry(target string, maxWait time.Duration) error {
+	argv := []string{target, "painter", "run"}
+	env := os.Environ()
+	deadline := time.Now().Add(maxWait)
+	for {
+		err := syscall.Exec(target, argv, env)
+		if (err == syscall.ETXTBSY || err == syscall.ENOEXEC) && time.Now().Before(deadline) {
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+		return err
+	}
 }
 
 // resolveSessionIDs expands an optional id/prefix argument against the cache
