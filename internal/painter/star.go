@@ -32,6 +32,11 @@ const (
 type StarProgram struct {
 	path   string
 	render starlark.Callable
+	// reads is every attribute name the module selects (v.X) or names as a
+	// string, from its parse tree; nil when it could not be parsed again.
+	// The painter's seat feed reads it to know which session facts a label
+	// renders (feed.go).
+	reads map[string]bool
 }
 
 // loadStarConfig evaluates the module and resolves statics. Any failure that
@@ -79,7 +84,7 @@ func loadStarConfig(path string, data []byte, diag Diag) Config {
 	}
 	cfg := resolveConfig(raw, diag)
 	cfg.Tokens, cfg.Params, cfg.DisplayAgent = nil, nil, ""
-	cfg.Star = &StarProgram{path: path, render: render}
+	cfg.Star = &StarProgram{path: path, render: render, reads: starReads(path, data)}
 	return cfg
 }
 
@@ -256,4 +261,26 @@ func starErr(err error) string {
 func lastLine(s string) string {
 	lines := strings.Split(strings.TrimSpace(s), "\n")
 	return lines[len(lines)-1]
+}
+
+// starReads collects the attribute names a module can read off v: every
+// selector name and every string literal (getattr(v, "X")), comments excluded.
+func starReads(path string, data []byte) map[string]bool {
+	f, err := (&syntax.FileOptions{}).Parse(path, data, 0)
+	if err != nil {
+		return nil
+	}
+	reads := map[string]bool{}
+	syntax.Walk(f, func(n syntax.Node) bool {
+		switch n := n.(type) {
+		case *syntax.DotExpr:
+			reads[n.Name.Name] = true
+		case *syntax.Literal:
+			if s, ok := n.Value.(string); ok {
+				reads[s] = true
+			}
+		}
+		return true
+	})
+	return reads
 }
