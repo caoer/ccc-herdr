@@ -131,9 +131,13 @@ type Painter struct {
 	// sessions); discovery adds caches created in between. dirMod and names
 	// are the cache dir's last listing, re-read only when its mtime moves.
 	pollMu sync.Mutex
-	polled map[string]fileStamp
-	names  map[string]bool
-	dirMod time.Time
+	// feed is the daemon's seat feed (feed.go): while it is live the stat
+	// pass is skipped. feedRefusal is the last refusal logged.
+	feed        feedState
+	feedRefusal string
+	polled      map[string]fileStamp
+	names       map[string]bool
+	dirMod      time.Time
 
 	// Pane-liveness sets from the last snapshot fetch (sweep-refreshed), one
 	// per herdr socket: a cache binding whose pane is gone must not be
@@ -201,7 +205,9 @@ func (p *Painter) Run(ctx context.Context) error {
 
 	// fsnotify watches the config dir alone. The cache dir holds thousands
 	// of files and takes several writes a second; kqueue re-registers every
-	// entry on each directory change, so the caches are polled instead.
+	// entry on each directory change, so the caches are not watched here: the
+	// daemon's seat feed names each change (feed.go), and the caches are
+	// polled while it is absent.
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
 		return err
@@ -217,6 +223,7 @@ func (p *Painter) Run(ctx context.Context) error {
 	go p.herdrLink(ctx)
 	go p.Sweep() // start = repaint all (fresh memory always sends)
 	go p.pollLoop(ctx)
+	go p.feedLoop(ctx)
 
 	ticker := time.NewTicker(sweepInterval)
 	defer ticker.Stop()
@@ -307,7 +314,9 @@ func (p *Painter) pollLoop(ctx context.Context) {
 				return
 			}
 		case <-ticker.C:
-			p.pollOnce()
+			if !p.feed.live.Load() {
+				p.pollOnce()
+			}
 		}
 	}
 }
