@@ -360,6 +360,21 @@ func profileFromTranscriptPath(path string) string {
 	return ""
 }
 
+// ShortID is the fleet's 8-hex handle for a session id, the value the daemon
+// compares a pane's `id` token with (ccc-statusd internal/conv ShortID; keep
+// the two equal). A UUIDv7 (codex, grok) opens with a millisecond clock, so
+// its first 8 hex are the same for every session born within 65 s and name
+// none of them: it takes its last 8. Every other id takes its first 8.
+func ShortID(id string) string {
+	if len(id) == 36 && id[8] == '-' && id[13] == '-' && id[14] == '7' && id[18] == '-' && id[23] == '-' {
+		return id[len(id)-8:]
+	}
+	if len(id) > 8 {
+		return id[:8]
+	}
+	return id
+}
+
 // Vars builds the {{VAR}} values for template interpolation. All values are
 // SESSION facts. A fact that does not exist yet is the empty string, which
 // the composer maps onto herdr's token-clear convention.
@@ -367,7 +382,7 @@ func Vars(sessionID string, c Cache, entry MapEntry) map[string]string {
 	card := readCard(entry.AgentFile) // one read serves role and session
 	vars := map[string]string{
 		"SESSION_ID":       sessionID,
-		"SESSION_ID_SHORT": sessionID,
+		"SESSION_ID_SHORT": ShortID(sessionID),
 		"CCC_SESSION":      "ad-hoc", // unjoined default
 		"ROLE":             roleFrom(card, c),
 		"TITLE":            c.CustomTitle,
@@ -378,9 +393,6 @@ func Vars(sessionID string, c Cache, entry MapEntry) map[string]string {
 		"CONTEXT_PERCENT":  itoa(c.ContextPercent),
 		"COST":             trimFloat(c.Cost),
 		"IDLE":             FormatIdle(time.Since(c.LastActivity()), c.LastActivity().IsZero()),
-	}
-	if len(sessionID) >= 8 {
-		vars["SESSION_ID_SHORT"] = sessionID[:8]
 	}
 	if s := sessionFrom(card, entry); s != "" {
 		vars["CCC_SESSION"] = s
@@ -457,14 +469,15 @@ func LiveByShort() map[string]Cache {
 	out := make(map[string]Cache, len(entries))
 	for _, e := range entries {
 		name := e.Name()
-		if e.IsDir() || !strings.HasSuffix(name, ".json") || len(name) < 8+len(".json") || name == "session-map.json" {
+		sid, ok := strings.CutSuffix(name, ".json")
+		if e.IsDir() || !ok || len(sid) < 8 || name == "session-map.json" {
 			continue
 		}
 		c, err := ReadCache(filepath.Join(dir, name))
 		if err != nil || c.Ended() {
 			continue
 		}
-		short := name[:8]
+		short := ShortID(sid)
 		if cur, ok := out[short]; ok && !c.LastSessionStart.After(cur.LastSessionStart) {
 			continue
 		}
