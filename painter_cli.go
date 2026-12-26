@@ -286,13 +286,13 @@ func runCheck(args []string) int {
 		if ok {
 			line, err := herdr.WireLine(report)
 			if err == nil {
-				fmt.Printf("%s identity: %s\n", shortID(sid), line)
+				fmt.Printf("%s identity: %s\n", facts.ShortID(sid), line)
 			}
 		}
 		if cfg.AUQLabel != "" {
 			line, err := herdr.WireLine(painter.ComposeAUQ(cache.HerdrPaneID, cfg, cache.AUQPending))
 			if err == nil {
-				fmt.Printf("%s auq:      %s\n", shortID(sid), line)
+				fmt.Printf("%s auq:      %s\n", facts.ShortID(sid), line)
 			}
 		}
 	}
@@ -332,12 +332,4 @@ func runPaint(args []string) int {
 	}
 	fmt.Printf("painted %d session(s)\n", painted)
 	return 0
-}
-
-// shortID trims a session id for display without assuming its length.
-func shortID(sid string) string {
-	if len(sid) > 8 {
-		return sid[:8]
-	}
-	return sid
 }
